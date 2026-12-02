@@ -1,6 +1,7 @@
 // sources.js — omdbBest: prefixsiz ID'ye sadece "tt" ekle, sıfırları temizleme (Se7en tt0114369 kritik düzeltme)
 // Faz 3: omdb() in-memory cache (5dk TTL, max 100 entry) — OMDb kotasını 2x korur
 import { safeJSON, movieKey, yearOf, norm, getFilmmapCache, putFilmmapCache, getMetatakeExtendedCache, putMetatakeExtendedCache } from "./db.js";
+import { crawloraStillFrames, getCrawloraDiagnostics } from "./crawlora-images.js";
 
 const TMDB_BASE = "https://api.themoviedb.org/3";
 const USER_AGENT = "FilmKesifMotoru/1.0 (https://github.com/VefaEser/film-proxy; contact:vefaeser@ornitonerenk.com)";
@@ -94,20 +95,34 @@ function omdbCacheKey(params) {
 }
 function omdbCacheGet(key) {
   if (!key) return null;
+
   const entry = omdbCache.get(key);
   if (!entry) return null;
-  if (Date.now() - entry.ts > OMDB_CACHE_TTL_MS) { omdbCache.delete(key); return null; }
+
+  if (Date.now() - entry.ts > OMDB_CACHE_TTL_MS) {
+    omdbCache.delete(key);
+    return null;
+  }
+
+  // Erişilen kaydı Map'in sonuna taşı: gerçek LRU sırası.
+  omdbCache.delete(key);
+  omdbCache.set(key, entry);
+
   return entry.data;
 }
 function omdbCacheSet(key, data) {
   if (!key || !data) return;
-  // LRU benzeri temizlik: max aşılırsa en eski 20 entry'yi sil
-  if (omdbCache.size >= OMDB_CACHE_MAX) {
-    const toDelete = [];
-    let count = 0;
-    for (const k of omdbCache.keys()) { if (count >= 20) break; toDelete.push(k); count++; }
-    for (const k of toDelete) omdbCache.delete(k);
+
+  // Aynı anahtar yeniden yazılıyorsa eski konumunu kaldır.
+  omdbCache.delete(key);
+
+  // Kapasite doluysa yalnızca en uzun süredir kullanılmayan kaydı çıkar.
+  while (omdbCache.size >= OMDB_CACHE_MAX) {
+    const oldestKey = omdbCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    omdbCache.delete(oldestKey);
   }
+
   omdbCache.set(key, { ts: Date.now(), data });
 }
 
@@ -253,33 +268,1022 @@ export async function metatakeExtended(env, movie, outerSignal) {
   } catch (e) { console.warn("metatake extended:", e.message); return null; }
 }
 
-async function opensubtitlesDensity(env, movie, outerSignal) { if (!env.OPENSUBTITLES_API_KEY) return null; const imdbId = String(movie.imdbID || movie.imdb_id || "").replace(/^tt/, ""); const runtime = Number(movie.runtime) || 0; if (!imdbId || !runtime) return null; try { const base = "https://api.opensubtitles.com/api/v1"; const headers = { "Api-Key": env.OPENSUBTITLES_API_KEY, "User-Agent": USER_AGENT, "Accept": "application/json" }; const search = await fetchJSON(`${base}/subtitles?imdb_id=${encodeURIComponent(imdbId)}&languages=en`, { headers }, "OpenSubtitles search", 15000, outerSignal); const items = Array.isArray(search?.data) ? search.data : []; if (!items.length) return null; items.sort((a, b) => Number((b.attributes?.download_count) || 0) - Number((a.attributes?.download_count) || 0)); const fileId = items[0]?.attributes?.files?.[0]?.file_id; if (!fileId) return null; if (!env.OPENSUBTITLES_USERNAME || !env.OPENSUBTITLES_PASSWORD) return null; const login = await fetchJSON(`${base}/login`, { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify({ username: env.OPENSUBTITLES_USERNAME, password: env.OPENSUBTITLES_PASSWORD }) }, "OpenSubtitles login", 10000, outerSignal); const token = login?.token; if (!token) return null; const dl = await fetchJSON(`${base}/download`, { method: "POST", headers: { ...headers, "Content-Type": "application/json", "Authorization": `Bearer ${token}` }, body: JSON.stringify({ file_id: fileId }) }, "OpenSubtitles download", 15000, outerSignal); const link = dl?.link; if (!link) return null; const subRes = await fetch(link, { signal: AbortSignal.any ? AbortSignal.any([outerSignal, AbortSignal.timeout(15000)].filter(Boolean)) : undefined }); if (!subRes.ok) return null; const text = await subRes.text(); const plain = text.replace(/<[^>]+>/g, "").replace(/\\N/g, " ").replace(/[{][^}]*[}]/g, "").trim(); const chars = plain.length; if (chars < 100) return null; const density = Math.max(0, Math.min(100, Math.round((chars / runtime) / 10))); return { density, chars, runtime, source: "opensubtitles" }; } catch (e) { console.warn("opensubtitles:", e.message); return null; } }
-async function subsourceDensity(env, movie, outerSignal) { if (!env.SUBSOURCE_API_KEY) return null; const imdbId = String(movie.imdbID || movie.imdb_id || "").replace(/^tt/, ""); const runtime = Number(movie.runtime) || 0; if (!imdbId || !runtime) return null; try { const headers = { "X-API-Key": env.SUBSOURCE_API_KEY, "User-Agent": USER_AGENT, "Accept": "application/json" }; const search = await fetchJSON(`https://api.subsource.net/api/v1/search?imdb=${encodeURIComponent(imdbId)}&language=en`, { headers }, "SubSource search", 15000, outerSignal); const items = Array.isArray(search?.subtitles) ? search.subtitles : (Array.isArray(search?.data) ? search.data : []); if (!items.length) return null; const best = items[0]; const downloadUrl = best?.download_url || best?.url; if (!downloadUrl) return null; const subRes = await fetch(downloadUrl, { headers, signal: AbortSignal.any ? AbortSignal.any([outerSignal, AbortSignal.timeout(15000)].filter(Boolean)) : undefined }); if (!subRes.ok) return null; const text = await subRes.text(); const plain = text.replace(/<[^>]+>/g, "").replace(/\\N/g, " ").replace(/[{][^}]*[}]/g, "").trim(); const chars = plain.length; if (chars < 100) return null; const density = Math.max(0, Math.min(100, Math.round((chars / runtime) / 10))); return { density, chars, runtime, source: "subsource" }; } catch (e) { console.warn("subsource:", e.message); return null; } }
-async function subdlDensity(env, movie, outerSignal) { if (!env.SUBDL_API_KEY) return null; const imdbId = String(movie.imdbID || movie.imdb_id || "").replace(/^tt/, ""); const runtime = Number(movie.runtime) || 0; if (!imdbId || !runtime) return null; try { const headers = { "api_key": env.SUBDL_API_KEY, "User-Agent": USER_AGENT, "Accept": "application/json" }; const search = await fetchJSON(`https://api.subdl.com/api/v1/subtitles?api_key=${encodeURIComponent(env.SUBDL_API_KEY)}&imdb_id=${encodeURIComponent(imdbId)}&languages=EN`, { headers }, "SubDL search", 15000, outerSignal); const items = Array.isArray(search?.subtitles) ? search.subtitles : (Array.isArray(search?.data) ? search.data : []); if (!items.length) return null; const best = items[0]; const link = best?.url || best?.download_url; if (!link) return null; const fullUrl = link.startsWith("http") ? link : `https://dl.subdl.com${link}`; const subRes = await fetch(fullUrl, { signal: AbortSignal.any ? AbortSignal.any([outerSignal, AbortSignal.timeout(15000)].filter(Boolean)) : undefined }); if (!subRes.ok) return null; const text = await subRes.text(); const plain = text.replace(/<[^>]+>/g, "").replace(/\\N/g, " ").replace(/[{][^}]*[}]/g, "").trim(); const chars = plain.length; if (chars < 100) return null; const density = Math.max(0, Math.min(100, Math.round((chars / runtime) / 10))); return { density, chars, runtime, source: "subdl" }; } catch (e) { console.warn("subdl:", e.message); return null; } }
-export async function fetchSubtitleDensity(env, movie, outerSignal) { const chain = [subsourceDensity, subdlDensity, opensubtitlesDensity]; for (const fn of chain) { try { const r = await fn(env, movie, outerSignal); if (r && r.density != null) return r; } catch (e) { /* devam */ } } return null; }
 
-async function commonsScenes(env, movie, outerSignal) { const title = movie.original_title || movie.title || ""; if (!title) return []; const url = new URL("https://commons.wikimedia.org/w/api.php"); url.searchParams.set("action", "query"); url.searchParams.set("format", "json"); url.searchParams.set("generator", "search"); url.searchParams.set("gsrsearch", `filetype:bitmap "${title}" film still OR scene`); url.searchParams.set("gsrnamespace", "6"); url.searchParams.set("gsrlimit", "20"); url.searchParams.set("prop", "imageinfo"); url.searchParams.set("iiprop", "url|extmetadata"); url.searchParams.set("iiurlwidth", "640"); const data = await fetchJSON(url.toString(), { headers: { "User-Agent": USER_AGENT } }, "Wikimedia Commons", 18000, outerSignal); const pages = Object.values(data.query?.pages || {}); return pages.map(p => { const i = p.imageinfo?.[0] || {}, meta = i.extmetadata || {}; return { source: "commons", title: p.title || "", url: i.thumburl || i.url || "", pageUrl: i.descriptionurl || "", description: meta.ImageDescription?.value || "", categories: meta.Categories?.value || "", license: meta.LicenseShortName?.value || "", vote_average: 0 }; }).filter(x => x.url && isLikelySceneImage(x)); }
-function isLikelySceneImage(img) { const text = `${img.title || ""} ${img.description || ""} ${img.categories || ""}`.toLowerCase(); if (/(poster|portrait|headshot|actor|actress|cast|logo|cover|selfie|signature)/.test(text)) return false; return /(still|scene|screenshot|frame|film)/.test(text); }
-async function tmdbBackdrops(env, movie, outerSignal) { if (!movie.id) return []; const data = await tmdb(env, `/movie/${movie.id}/images`, { include_image_language: "en,tr,null" }, outerSignal); const backdrops = Array.isArray(data.backdrops) ? data.backdrops : []; return backdrops.map(b => ({ source: "tmdb", title: movie.original_title || movie.title || "", url: `https://image.tmdb.org/t/p/w342${b.file_path}`, pageUrl: `https://www.themoviedb.org/movie/${movie.id}`, license: "TMDB", description: "", vote_average: b.vote_average || 0 })).filter(x => x.url); }
+function getRuntimeMinutes(movie = {}) {
+  const value = movie.runtime ?? movie.runtime_minutes ?? movie.Runtime;
 
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  }
+
+  const text = String(value || "").trim().toLowerCase();
+  if (!text) return 0;
+
+  // 1h 50m, 1 hour 50 minutes
+  let match = text.match(/^(\d+(?:[.,]\d+)?)\s*h(?:ours?)?\s*(\d+(?:[.,]\d+)?)?\s*m?(?:in(?:ute)?s?)?$/i);
+  if (match) {
+    const hours = Number(match[1].replace(",", "."));
+    const minutes = Number((match[2] || "0").replace(",", "."));
+    const total = hours * 60 + minutes;
+    return Number.isFinite(total) && total > 0 ? total : 0;
+  }
+
+  // 110 min, 110 minutes
+  match = text.match(/^(\d+(?:[.,]\d+)?)\s*(?:min|mins|minute|minutes)$/i);
+  if (match) {
+    const minutes = Number(match[1].replace(",", "."));
+    return Number.isFinite(minutes) && minutes > 0 ? minutes : 0;
+  }
+
+  // 1:50 biçimi
+  match = text.match(/^(\d{1,3}):(\d{1,2})$/);
+  if (match) {
+    const total = Number(match[1]) * 60 + Number(match[2]);
+    return total > 0 ? total : 0;
+  }
+
+  // Sadece sayısal dakika
+  const numeric = Number(text.replace(",", "."));
+  return Number.isFinite(numeric) && numeric > 0 ? numeric : 0;
+}
+
+
+
+
+async function readSubtitlePlainText(response) {
+  if (!response || !response.ok) return null;
+
+  const MAX_ARCHIVE_BYTES = 25 * 1024 * 1024;
+  const MAX_TEXT_BYTES = 20 * 1024 * 1024;
+  const SUPPORTED = /\.(srt|vtt|ass|ssa|txt)$/i;
+
+  async function readStreamLimited(stream, maxBytes) {
+    if (!stream) return null;
+
+    const reader = stream.getReader();
+    const chunks = [];
+    let total = 0;
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || !value.length) continue;
+
+        total += value.length;
+
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch {}
+          return null;
+        }
+
+        chunks.push(value);
+      }
+
+      const result = new Uint8Array(total);
+      let offset = 0;
+
+      for (const chunk of chunks) {
+        result.set(chunk, offset);
+        offset += chunk.length;
+      }
+
+      return result;
+    } catch {
+      try { await reader.cancel(); } catch {}
+      return null;
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+  }
+
+  async function decompressBytes(input, format) {
+    if (typeof DecompressionStream === "undefined") return null;
+
+    try {
+      const stream = new Blob([input]).stream().pipeThrough(
+        new DecompressionStream(format)
+      );
+
+      return await readStreamLimited(stream, MAX_TEXT_BYTES);
+    } catch {
+      return null;
+    }
+  }
+
+  function hasForbiddenControls(value) {
+    return /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(value);
+  }
+
+  function decodeText(bytes, preferredCharset = "") {
+    if (!bytes || !bytes.length) return null;
+
+    try {
+      let decoded = null;
+
+      // UTF-8 BOM
+      if (
+        bytes.length >= 3 &&
+        bytes[0] === 0xef &&
+        bytes[1] === 0xbb &&
+        bytes[2] === 0xbf
+      ) {
+        decoded = new TextDecoder("utf-8").decode(bytes.subarray(3));
+        return hasForbiddenControls(decoded) ? null : decoded;
+      }
+
+      // UTF-16 LE BOM
+      if (
+        bytes.length >= 2 &&
+        bytes[0] === 0xff &&
+        bytes[1] === 0xfe
+      ) {
+        decoded = new TextDecoder("utf-16le").decode(bytes.subarray(2));
+        return hasForbiddenControls(decoded) ? null : decoded;
+      }
+
+      // UTF-16 BE BOM
+      if (
+        bytes.length >= 2 &&
+        bytes[0] === 0xfe &&
+        bytes[1] === 0xff
+      ) {
+        decoded = new TextDecoder("utf-16be").decode(bytes.subarray(2));
+        return hasForbiddenControls(decoded) ? null : decoded;
+      }
+
+      // BOM bulunmayan metinlerde NUL baytlarını reddet.
+      if (bytes.subarray(0, Math.min(bytes.length, 4096)).includes(0)) {
+        return null;
+      }
+
+      if (preferredCharset) {
+        try {
+          decoded = new TextDecoder(preferredCharset).decode(bytes);
+          if (decoded && !hasForbiddenControls(decoded)) return decoded;
+        } catch {}
+      }
+
+      try {
+        decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        if (decoded && !hasForbiddenControls(decoded)) return decoded;
+      } catch {}
+
+      // UTF-8 olmayan yaygın altyazılar için yedek kodlamalar.
+      for (const charset of [
+        "windows-1254",
+        "windows-1252",
+        "iso-8859-9"
+      ]) {
+        try {
+          decoded = new TextDecoder(charset).decode(bytes);
+          if (decoded && !hasForbiddenControls(decoded)) return decoded;
+        } catch {}
+      }
+
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  try {
+    // HTTP yanıtını belleğe sınırsız yükleme.
+    let bytes;
+
+    if (response.body) {
+      bytes = await readStreamLimited(
+        response.body,
+        MAX_ARCHIVE_BYTES
+      );
+    } else {
+      // Body bulunmayan yanıtı sınırsız belleğe alma.
+      return null;
+    }
+
+    if (!bytes || !bytes.length) return null;
+
+    const contentType = response.headers?.get("content-type") || "";
+    const charsetMatch = contentType.match(
+      /charset\s*=\s*["']?([^;"'\s]+)/i
+    );
+    const preferredCharset = charsetMatch?.[1] || "";
+
+    // GZIP
+    if (
+      bytes.length >= 2 &&
+      bytes[0] === 0x1f &&
+      bytes[1] === 0x8b
+    ) {
+      const decompressed = await decompressBytes(bytes, "gzip");
+      if (!decompressed) return null;
+      return decodeText(decompressed, preferredCharset);
+    }
+
+    // ZIP / ZIP64
+    if (
+      bytes.length >= 4 &&
+      bytes[0] === 0x50 &&
+      bytes[1] === 0x4b &&
+      [0x03, 0x05, 0x07].includes(bytes[2])
+    ) {
+      const view = new DataView(
+        bytes.buffer,
+        bytes.byteOffset,
+        bytes.byteLength
+      );
+
+      const decoder = new TextDecoder();
+
+      const readU64 = (offset) => {
+        if (offset < 0 || offset + 8 > bytes.length) return null;
+
+        const value = view.getBigUint64(offset, true);
+
+        if (value > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+        return Number(value);
+      };
+
+      // ZIP64 alanı, kendi tanımlı sınırının dışından veri okuyamaz.
+      const readZip64U64 = (offset, fieldEnd) => {
+        if (offset < 0 || offset + 8 > fieldEnd) return null;
+        return readU64(offset);
+      };
+
+      // ZIP girdisinin açılmış içeriği için CRC32 doğrulaması.
+      const crc32Table = new Uint32Array(256);
+
+      for (let n = 0; n < 256; n++) {
+        let value = n;
+
+        for (let bit = 0; bit < 8; bit++) {
+          value = (value & 1)
+            ? (0xedb88320 ^ (value >>> 1))
+            : (value >>> 1);
+        }
+
+        crc32Table[n] = value >>> 0;
+      }
+
+      const crc32 = (data) => {
+        let crc = 0xffffffff;
+
+        for (let i = 0; i < data.length; i++) {
+          crc = crc32Table[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
+        }
+
+        return (crc ^ 0xffffffff) >>> 0;
+      };
+
+      // End of Central Directory
+      let eocd = -1;
+      const searchStart = Math.max(0, bytes.length - 65557);
+
+      for (let i = bytes.length - 22; i >= searchStart; i--) {
+        if (
+          i + 4 <= bytes.length &&
+          view.getUint32(i, true) === 0x06054b50
+        ) {
+          eocd = i;
+          break;
+        }
+      }
+
+      if (eocd < 0 || eocd + 22 > bytes.length) return null;
+
+      const commentLength = view.getUint16(eocd + 20, true);
+
+      if (eocd + 22 + commentLength !== bytes.length) return null;
+
+      // Çok diskli ZIP desteklenmiyor.
+      if (
+        view.getUint16(eocd + 4, true) !== 0 ||
+        view.getUint16(eocd + 6, true) !== 0
+      ) return null;
+
+      const diskEntries = view.getUint16(eocd + 8, true);
+      let entryCount = view.getUint16(eocd + 10, true);
+      let centralSize = view.getUint32(eocd + 12, true);
+      let centralOffset = view.getUint32(eocd + 16, true);
+
+      if (
+        diskEntries !== entryCount &&
+        entryCount !== 0xffff
+      ) return null;
+
+      const needsZip64 =
+        entryCount === 0xffff ||
+        centralSize === 0xffffffff ||
+        centralOffset === 0xffffffff;
+
+      let zip64RecordOffset = null;
+
+      if (needsZip64) {
+        const locator = eocd - 20;
+
+        if (
+          locator < 0 ||
+          view.getUint32(locator, true) !== 0x07064b50
+        ) return null;
+
+        if (
+          view.getUint32(locator + 4, true) !== 0 ||
+          view.getUint32(locator + 16, true) !== 1
+        ) return null;
+
+        const zip64Offset = readU64(locator + 8);
+        zip64RecordOffset = zip64Offset;
+
+        if (
+          zip64Offset === null ||
+          zip64Offset + 56 > locator ||
+          view.getUint32(zip64Offset, true) !== 0x06064b50
+        ) return null;
+
+        const zip64RecordSize = readU64(zip64Offset + 4);
+
+        // ZIP64 sabit kayıt bölümü en az 44 bayt olmalı.
+        // Kayıt, locator alanının üzerine taşmamalı.
+        if (
+          zip64RecordSize === null ||
+          zip64RecordSize < 44 ||
+          zip64Offset + 12 + zip64RecordSize > locator
+        ) return null;
+
+        if (
+          view.getUint32(zip64Offset + 16, true) !== 0 ||
+          view.getUint32(zip64Offset + 20, true) !== 0
+        ) return null;
+
+        const zip64DiskEntries = readU64(zip64Offset + 24);
+        const zip64TotalEntries = readU64(zip64Offset + 32);
+        const zip64CentralSize = readU64(zip64Offset + 40);
+        const zip64CentralOffset = readU64(zip64Offset + 48);
+
+        if (
+          zip64DiskEntries === null ||
+          zip64TotalEntries === null ||
+          zip64CentralSize === null ||
+          zip64CentralOffset === null ||
+          zip64DiskEntries !== zip64TotalEntries
+        ) return null;
+
+        entryCount = zip64TotalEntries;
+        centralSize = zip64CentralSize;
+        centralOffset = zip64CentralOffset;
+      }
+
+      if (
+        !Number.isSafeInteger(entryCount) ||
+        entryCount > 1000 ||
+        !Number.isSafeInteger(centralSize) ||
+        !Number.isSafeInteger(centralOffset) ||
+        centralOffset < 0 ||
+        centralSize < 0 ||
+        centralOffset + centralSize > bytes.length
+      ) return null;
+
+      const centralEnd = centralOffset + centralSize;
+      const centralLimit = zip64RecordOffset !== null
+        ? zip64RecordOffset
+        : eocd;
+
+      if (
+        !Number.isSafeInteger(centralEnd) ||
+        centralEnd > centralLimit
+      ) return null;
+
+      const extracted = [];
+      let offset = centralOffset;
+      let totalExtracted = 0;
+
+      for (let i = 0; i < entryCount; i++) {
+        // Bozuk merkez dizininde kısmi sonuç döndürme.
+        if (
+          offset + 46 > centralEnd ||
+          view.getUint32(offset, true) !== 0x02014b50
+        ) return null;
+
+        const flags = view.getUint16(offset + 8, true);
+        const method = view.getUint16(offset + 10, true);
+        const expectedCrc32 = view.getUint32(offset + 16, true);
+
+        let compressedSize = view.getUint32(offset + 20, true);
+        let uncompressedSize = view.getUint32(offset + 24, true);
+
+        const nameLength = view.getUint16(offset + 28, true);
+        const extraLength = view.getUint16(offset + 30, true);
+        const commentLength = view.getUint16(offset + 32, true);
+
+        let localOffset = view.getUint32(offset + 42, true);
+
+        const nextOffset =
+          offset + 46 + nameLength + extraLength + commentLength;
+
+        if (nextOffset > centralEnd) return null;
+
+        const nameStart = offset + 46;
+        const name = decoder.decode(
+          bytes.slice(nameStart, nameStart + nameLength)
+        );
+
+        // ZIP64 ek alanları
+        if (
+          compressedSize === 0xffffffff ||
+          uncompressedSize === 0xffffffff ||
+          localOffset === 0xffffffff
+        ) {
+          let extraPos = nameStart + nameLength;
+          const extraEnd = extraPos + extraLength;
+          let zip64Found = false;
+
+          while (extraPos < extraEnd) {
+            if (extraPos + 4 > extraEnd) return null;
+
+            const fieldId = view.getUint16(extraPos, true);
+            const fieldLength = view.getUint16(extraPos + 2, true);
+            const fieldStart = extraPos + 4;
+            const fieldEnd = fieldStart + fieldLength;
+
+            if (fieldEnd > extraEnd) return null;
+
+            if (fieldId === 0x0001) {
+              if (zip64Found) return null;
+
+              let p = fieldStart;
+
+              if (uncompressedSize === 0xffffffff) {
+                uncompressedSize = readZip64U64(p, fieldEnd);
+                if (uncompressedSize === null) return null;
+                p += 8;
+              }
+
+              if (compressedSize === 0xffffffff) {
+                compressedSize = readZip64U64(p, fieldEnd);
+                if (compressedSize === null) return null;
+                p += 8;
+              }
+
+              if (localOffset === 0xffffffff) {
+                localOffset = readZip64U64(p, fieldEnd);
+                if (localOffset === null) return null;
+              }
+
+              zip64Found = true;
+            }
+
+            // ZIP64 sonrasında gelen diğer ek alanları da denetle.
+            extraPos = fieldEnd;
+          }
+
+          if (extraPos !== extraEnd) return null;
+          if (!zip64Found) return null;
+        }
+
+        offset = nextOffset;
+
+        if (!SUPPORTED.test(name) || name.endsWith("/")) continue;
+
+        // Geleneksel, güçlü veya merkezi dizin şifrelemesi olan
+        // girdileri açmaya çalışma.
+        if ((flags & (0x0001 | 0x0040 | 0x2000)) !== 0) continue;
+
+        if (
+          ![0, 8].includes(method) ||
+          !Number.isSafeInteger(compressedSize) ||
+          !Number.isSafeInteger(uncompressedSize) ||
+          !Number.isSafeInteger(localOffset) ||
+          compressedSize < 0 ||
+          uncompressedSize < 0 ||
+          uncompressedSize > MAX_TEXT_BYTES ||
+          localOffset < 0 ||
+          localOffset + 30 > centralOffset
+        ) return null;
+
+        if (view.getUint32(localOffset, true) !== 0x04034b50) {
+          return null;
+        }
+
+        const localFlags = view.getUint16(localOffset + 6, true);
+        const localMethod = view.getUint16(localOffset + 8, true);
+
+        if (
+          (localFlags & 0x0001) !== 0 ||
+          localMethod !== method ||
+          localFlags !== flags
+        ) return null;
+
+        const localNameLength = view.getUint16(localOffset + 26, true);
+        const localExtraLength = view.getUint16(localOffset + 28, true);
+
+        const localNameStart = localOffset + 30;
+        const localNameEnd = localNameStart + localNameLength;
+        const localHeaderEnd = localNameEnd + localExtraLength;
+
+        if (
+          localHeaderEnd > centralOffset ||
+          localNameLength !== nameLength
+        ) return null;
+
+        const localNameBytes = bytes.slice(
+          localNameStart,
+          localNameEnd
+        );
+
+        const centralNameBytes = bytes.slice(
+          nameStart,
+          nameStart + nameLength
+        );
+
+        if (
+          localNameBytes.length !== centralNameBytes.length ||
+          localNameBytes.some((value, index) =>
+            value !== centralNameBytes[index]
+          )
+        ) return null;
+
+        const dataStart = localHeaderEnd;
+        const dataEnd = dataStart + compressedSize;
+
+        if (
+          dataStart < localOffset + 30 ||
+          dataEnd < dataStart ||
+          dataEnd > centralOffset
+        ) return null;
+
+        const compressed = bytes.slice(dataStart, dataEnd);
+        let content = null;
+
+        if (method === 0) {
+          content = compressed;
+        } else {
+          content = await decompressBytes(compressed, "deflate-raw");
+        }
+
+        if (!content || content.length > MAX_TEXT_BYTES) return null;
+
+        // Sıfır dahil her beyan edilen boyutu doğrula.
+        if (content.length !== uncompressedSize) return null;
+
+        // ZIP merkez dizinindeki CRC32 ile açılmış veriyi karşılaştır.
+        if (crc32(content) !== expectedCrc32) return null;
+
+        totalExtracted += content.length;
+
+        if (totalExtracted > MAX_TEXT_BYTES) return null;
+
+        const decoded = decodeText(content, preferredCharset);
+
+        if (decoded && decoded.trim()) {
+          extracted.push(decoded);
+        }
+      }
+
+      // Merkez dizininin tam olarak tüketilmesini zorunlu tut.
+      if (offset !== centralEnd) return null;
+
+      return extracted.length ? extracted.join("\n") : null;
+    }
+
+    // Normal metin dosyası
+    if (
+      bytes.subarray(0, Math.min(bytes.length, 4096)).includes(0)
+    ) return null;
+
+    return decodeText(bytes, preferredCharset);
+  } catch (error) {
+    console.warn("Altyazı metni okunamadı:", error.message);
+    return null;
+  }
+}
+async function opensubtitlesDensity(env, movie, outerSignal) { if (!env.OPENSUBTITLES_API_KEY) return null; const imdbId = String(movie.imdbID || movie.imdb_id || "").replace(/^tt/, ""); const runtime = getRuntimeMinutes(movie); if (!imdbId || !runtime) return null; try { const base = "https://api.opensubtitles.com/api/v1"; const headers = { "Api-Key": env.OPENSUBTITLES_API_KEY, "User-Agent": USER_AGENT, "Accept": "application/json" }; const search = await fetchJSON(`${base}/subtitles?imdb_id=${encodeURIComponent(imdbId)}&languages=en`, { headers }, "OpenSubtitles search", 15000, outerSignal); const items = Array.isArray(search?.data) ? search.data : []; if (!items.length) return null; items.sort((a, b) => Number((b.attributes?.download_count) || 0) - Number((a.attributes?.download_count) || 0)); const fileId = items[0]?.attributes?.files?.[0]?.file_id; if (!fileId) return null; if (!env.OPENSUBTITLES_USERNAME || !env.OPENSUBTITLES_PASSWORD) return null; const login = await fetchJSON(`${base}/login`, { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify({ username: env.OPENSUBTITLES_USERNAME, password: env.OPENSUBTITLES_PASSWORD }) }, "OpenSubtitles login", 10000, outerSignal); const token = login?.token; if (!token) return null; const dl = await fetchJSON(`${base}/download`, { method: "POST", headers: { ...headers, "Content-Type": "application/json", "Authorization": `Bearer ${token}` }, body: JSON.stringify({ file_id: fileId }) }, "OpenSubtitles download", 15000, outerSignal); const link = dl?.link; if (!link) return null; const subRes = await fetch(link, { signal: AbortSignal.any ? AbortSignal.any([outerSignal, AbortSignal.timeout(15000)].filter(Boolean)) : undefined }); if (!subRes.ok) return null; const plain = await readSubtitlePlainText(subRes); if (!plain) return null; const chars = plain.length; if (chars < 100) return null; const density = Math.max(0, Math.min(100, (chars / runtime) / 10)); return { density, chars, runtime, source: "opensubtitles" }; } catch (e) { console.warn("opensubtitles:", e.message); return null; } }
+async function subsourceDensity(env, movie, outerSignal) { if (!env.SUBSOURCE_API_KEY) return null; const imdbId = String(movie.imdbID || movie.imdb_id || "").replace(/^tt/, ""); const runtime = getRuntimeMinutes(movie); if (!imdbId || !runtime) return null; try { const headers = { "X-API-Key": env.SUBSOURCE_API_KEY, "User-Agent": USER_AGENT, "Accept": "application/json" }; const search = await fetchJSON(`https://api.subsource.net/api/v1/search?imdb=${encodeURIComponent(imdbId)}&language=en`, { headers }, "SubSource search", 15000, outerSignal); const items = Array.isArray(search?.subtitles) ? search.subtitles : (Array.isArray(search?.data) ? search.data : []); if (!items.length) return null; const best = items[0]; const downloadUrl = best?.download_url || best?.url; if (!downloadUrl) return null; const subRes = await fetch(downloadUrl, { headers, signal: AbortSignal.any ? AbortSignal.any([outerSignal, AbortSignal.timeout(15000)].filter(Boolean)) : undefined }); if (!subRes.ok) return null; const plain = await readSubtitlePlainText(subRes); if (!plain) return null; const chars = plain.length; if (chars < 100) return null; const density = Math.max(0, Math.min(100, (chars / runtime) / 10)); return { density, chars, runtime, source: "subsource" }; } catch (e) { console.warn("subsource:", e.message); return null; } }
+async function subdlDensity(env, movie, outerSignal) { if (!env.SUBDL_API_KEY) return null; const imdbId = String(movie.imdbID || movie.imdb_id || "").replace(/^tt/, ""); const runtime = getRuntimeMinutes(movie); if (!imdbId || !runtime) return null; try { const headers = { "api_key": env.SUBDL_API_KEY, "User-Agent": USER_AGENT, "Accept": "application/json" }; const search = await fetchJSON(`https://api.subdl.com/api/v1/subtitles?api_key=${encodeURIComponent(env.SUBDL_API_KEY)}&imdb_id=${encodeURIComponent(imdbId)}&languages=EN`, { headers }, "SubDL search", 15000, outerSignal); const items = Array.isArray(search?.subtitles) ? search.subtitles : (Array.isArray(search?.data) ? search.data : []); if (!items.length) return null; const best = items[0]; const link = best?.url || best?.download_url; if (!link) return null; const fullUrl = link.startsWith("http") ? link : `https://dl.subdl.com${link}`; const subRes = await fetch(fullUrl, { signal: AbortSignal.any ? AbortSignal.any([outerSignal, AbortSignal.timeout(15000)].filter(Boolean)) : undefined }); if (!subRes.ok) return null; const plain = await readSubtitlePlainText(subRes); if (!plain) return null; const chars = plain.length; if (chars < 100) return null; const density = Math.max(0, Math.min(100, (chars / runtime) / 10)); return { density, chars, runtime, source: "subdl" }; } catch (e) { console.warn("subdl:", e.message); return null; } }
+export async function fetchSubtitleDensity(env, movie, outerSignal) {
+  const sources = [
+    ["subsource", subsourceDensity],
+    ["subdl", subdlDensity],
+    ["opensubtitles", opensubtitlesDensity]
+  ];
+
+  const results = await Promise.all(
+    sources.map(async ([name, fn]) => {
+      try {
+        const result = await fn(env, movie, outerSignal);
+        if (!result || !Number.isFinite(Number(result.density))) return null;
+
+        return {
+          source: name,
+          density: Math.max(0, Math.min(100, Number(result.density))),
+          chars: Number(result.chars) || 0,
+          runtime: Number(result.runtime) || 0
+        };
+      } catch (error) {
+        return null;
+      }
+    })
+  );
+
+  const valid = results.filter(Boolean);
+  if (!valid.length) return null;
+
+  const average = valid.reduce((sum, item) => sum + item.density, 0) / valid.length;
+
+  return {
+    density: Math.round(average),
+    source: valid.map(item => item.source).join("+"),
+    sources: valid.map(item => item.source),
+    perSource: valid,
+    sourceCount: valid.length,
+    chars: valid.reduce((sum, item) => sum + item.chars, 0),
+    runtime: valid[0].runtime
+  };
+}
+function stripCommonsMarkup(value = "") {
+  return String(value || "")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&")
+    .replace(/&#\d+;/g, " ").replace(/&quot;/gi, '"')
+    .replace(/\s+/g, " ").trim();
+}
+function normalizeImageMatchText(value = "") {
+  return stripCommonsMarkup(value).toLowerCase().normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "").replace(/[_-]+/g, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+}
+function isLikelySceneImage(img, movieTitle = "") {
+  // Commons aramasında açıklama metnindeki tesadüfi "film/frame" sözcükleri
+  // eşleşme sayılmamalı. Kanıt yalnızca dosya adı ve kategorilerden alınır.
+  const file = normalizeImageMatchText(img.title || "");
+  const categories = normalizeImageMatchText(img.categories || "");
+  const evidence = `${file} ${categories}`;
+  if (/(^| )(poster|portrait|headshot|actor|actress|cast|logo|cover|selfie|signature|autograph|award|festival|premiere|monument|book|engraving)( |$)/.test(evidence)) return false;
+  const sceneEvidence = /\b(film|movie|production) stills?\b|\b(film|movie) scenes?\b|\b(screenshot|screen capture|film frame|movie frame)\b/.test(evidence);
+  if (!sceneEvidence) return false;
+  const title = normalizeImageMatchText(movieTitle);
+  const tokens = title.split(/\s+/).filter(t => t.length >= 3);
+  if (!tokens.length) return false;
+  // Dosya adında tam başlık veya başlığın tüm anlamlı kelimeleri bulunmalı.
+  const fileHasFullTitle = file.includes(title);
+  const fileMatched = tokens.filter(token => file.includes(token)).length;
+  const categoryMatched = tokens.filter(token => categories.includes(token)).length;
+  return fileHasFullTitle || fileMatched === tokens.length || categoryMatched === tokens.length;
+}
+
+async function commonsScenes(env, movie, outerSignal) {
+  const title = String(movie?.original_title || movie?.title || "").trim();
+  if (!title) return [];
+
+  try {
+    const params = new URLSearchParams({
+      action: "query",
+      format: "json",
+      formatversion: "2",
+      generator: "search",
+      gsrsearch: `filetype:bitmap "${title}" (film still OR scene OR frame)`,
+      gsrnamespace: "6",
+      gsrlimit: "20",
+      prop: "imageinfo|categories",
+      iiprop: "url|extmetadata",
+      iiurlwidth: "640",
+      cllimit: "max"
+    });
+
+    const data = await fetchJSON(
+      `https://commons.wikimedia.org/w/api.php?${params.toString()}`,
+      {
+        headers: {
+          "Accept": "application/json",
+          "User-Agent": USER_AGENT
+        }
+      },
+      "Wikimedia Commons",
+      18000,
+      outerSignal
+    );
+
+    const pages = Array.isArray(data?.query?.pages) ? data.query.pages : [];
+    return pages.map((page) => {
+      const info = page?.imageinfo?.[0];
+      if (!info) return null;
+
+      const meta = info.extmetadata || {};
+      const categories = (page.categories || [])
+        .map((item) => String(item.title || "").replace(/^Category:/i, ""))
+        .join(" ");
+
+      const description = String(
+        meta.ImageDescription?.value ||
+        meta.ObjectName?.value ||
+        ""
+      ).replace(/<[^>]*>/g, " ").trim();
+
+      const license = String(
+        meta.LicenseShortName?.value ||
+        meta.UsageTerms?.value ||
+        "Commons lisans bilgisi"
+      ).replace(/<[^>]*>/g, " ").trim();
+
+      return {
+        source: "commons",
+        source_id: `commons:${page.pageid || page.title}`,
+        title: String(page.title || ""),
+        url: info.thumburl || info.url || "",
+        pageUrl: info.descriptionurl || "",
+        description,
+        categories,
+        license,
+        attribution: String(meta.Artist?.value || "").replace(/<[^>]*>/g, " ").trim(),
+        width: Number(info.thumbwidth || info.width || 0),
+        height: Number(info.thumbheight || info.height || 0),
+        vote_average: 0
+      };
+    }).filter((image) =>
+      image &&
+      /^https:\/\//i.test(image.url) &&
+      isLikelySceneImage(
+        { title: image.title, categories: image.categories },
+        title
+      )
+    );
+  } catch (error) {
+    console.warn("commons scenes:", error.message);
+    throw error;
+  }
+}
+
+async function tmdbBackdrops(env, movie, outerSignal) {
+  if (!movie.id) return [];
+  const data = await tmdb(env, `/movie/${movie.id}/images`, { include_image_language: "en,tr,null" }, outerSignal);
+  return (Array.isArray(data.backdrops) ? data.backdrops : []).map((b, index) => ({
+    source: "tmdb", source_id: `tmdb:${b.file_path}`, image_type: "still_frame", title: movie.original_title || movie.title || "",
+    url: `https://image.tmdb.org/t/p/w780${b.file_path}`, pageUrl: `https://www.themoviedb.org/movie/${movie.id}`,
+    license: "TMDB terms apply", attribution: "TMDB", width: Number(b.width)||0, height: Number(b.height)||0,
+    vote_average: Number(b.vote_average)||0, position: index + 1
+  })).filter(x => x.url);
+}
+async function wikidataImages(env, imdbId, outerSignal) {
+  const diagnostics = { requested: 0, bindings: 0, accepted: 0, rejectedNoSceneEvidence: 0, reason: null };
+  if (!/^tt\d{5,12}$/.test(String(imdbId || ""))) {
+    diagnostics.reason = "invalid_or_missing_imdb_id";
+    const empty = []; empty.diagnostics = diagnostics; return empty;
+  }
+  diagnostics.requested = 1;
+  const query = `SELECT ?item ?itemLabel ?image WHERE { ?item wdt:P345 "${imdbId}"; wdt:P18 ?image. SERVICE wikibase:label { bd:serviceParam wikibase:language "en,tr". } } LIMIT 30`;
+  const url = "https://query.wikidata.org/sparql?query=" + encodeURIComponent(query);
+  const data = await fetchJSON(url, { headers: { "Accept": "application/sparql-results+json", "User-Agent": USER_AGENT } }, "Wikidata images", 18000, outerSignal);
+  const bindings = data.results?.bindings || [];
+  diagnostics.bindings = bindings.length;
+  const results = bindings.map((b, i) => {
+    const rawImageUrl = b.image?.value || "";
+    const imageUrl = rawImageUrl.replace(/^http:\/\//i, "https://");
+    const fileName = decodeURIComponent(imageUrl.split("/").pop() || "").replace(/_/g, " ").toLowerCase();
+    const sceneNameMatch = /\b(still|scene|frame|screenshot|film[ ._-]?still|movie[ ._-]?still|production[ ._-]?still)\b/i.test(fileName);
+    if (!sceneNameMatch) diagnostics.rejectedNoSceneEvidence++;
+    return { source: "wikidata", source_id: `wikidata:${imageUrl || i}`, image_type: "still_frame",
+      title: b.itemLabel?.value || fileName,
+      description: "Wikidata P18; yalnızca dosya adında sahne/kare kanıtı bulunan görseller kabul edilir",
+      url: imageUrl, pageUrl: b.item?.value || "", license: "Commons dosya sayfasında doğrulanmalı",
+      attribution: "Wikidata / bağlı medya", width: 0, height: 0, position: i + 1, vote_average: 0,
+      sceneNameMatch };
+  }).filter(x => /^https:\/\//i.test(x.url) && x.sceneNameMatch);
+  diagnostics.accepted = results.length;
+  if (!results.length) diagnostics.reason = bindings.length ? "no_scene_evidence_in_p18_filenames" : "no_p18_images_for_imdb_id";
+  results.diagnostics = diagnostics;
+  return results;
+}
+function imageDedupeKey(img) {
+  try { const u = new URL(img.url); return `${u.hostname.toLowerCase()}${u.pathname.toLowerCase()}`; }
+  catch { return String(img.source_id || img.url || "").toLowerCase(); }
+}
+// Aynı film karesinin açıklamaları çoğu zaman film/oyuncu adlarını tekrar eder.
+// Açıklama benzerliği kare benzerliği değildir; bu nedenle yalnızca gerçek URL
+// tekrarlarını ayıklıyoruz. Aksi halde TMDB ve Crawlora'daki farklı kareler
+// aynı başlığı taşıdığı için yanlışlıkla eleniyordu.
+function selectRepresentativeImages(groups, limit = 20) {
+  // Kalite önceliği: Crawlora sahne kareleri, ardından TMDB backdrops.
+  // Commons yalnızca dosya adı/kategori düzeyinde güçlü sahne kanıtı verirse
+  // son çare olarak kullanılır; Wikidata da aynı şekilde sıkı filtrelenir.
+  const sourceOrder = ["crawlora", "tmdb", "wikidata", "commons"];
+  const sourceCaps = { crawlora: 14, tmdb: 6, wikidata: 1, commons: 1 };
+  const seen = new Set();
+  const uniqueBySource = Object.fromEntries(sourceOrder.map(source => [source, []]));
+  for (const source of sourceOrder) {
+    for (const image of groups[source] || []) {
+      const key = imageDedupeKey(image);
+      if (!key || seen.has(key)) continue;
+      const w = Number(image.width) || 0, h = Number(image.height) || 0;
+      if (w && h && (w < 640 || h < 360)) continue;
+      seen.add(key);
+      uniqueBySource[source].push(image);
+    }
+  }
+  const pickSpaced = (items, count) => {
+    if (items.length <= count) return items.slice();
+    if (count <= 1) return [items[0]];
+    return Array.from({ length: count }, (_, i) => items[Math.round(i * (items.length - 1) / (count - 1))]);
+  };
+  const ordered = [];
+  const chosen = new Set();
+  for (const source of ["crawlora", "tmdb"]) {
+    const candidates = pickSpaced(uniqueBySource[source], Math.min(sourceCaps[source], limit));
+    for (const image of candidates) {
+      if (ordered.length >= limit) break;
+      ordered.push(image);
+      chosen.add(image);
+    }
+  }
+  // Önce iki güvenilir kaynağın bütün uygun kareleriyle 20'yi tamamla.
+  for (const source of ["crawlora", "tmdb"]) {
+    for (const image of uniqueBySource[source]) {
+      if (ordered.length >= limit) break;
+      if (chosen.has(image)) continue;
+      ordered.push(image); chosen.add(image);
+    }
+  }
+  // Wikidata ve Commons yalnızca Crawlora + TMDB toplamı 20'ye ulaşamazsa
+  // son çare olarak değerlendirilir.
+  for (const source of ["wikidata", "commons"]) {
+    for (const image of uniqueBySource[source]) {
+      if (ordered.length >= limit) break;
+      if (chosen.has(image)) continue;
+      ordered.push(image); chosen.add(image);
+    }
+  }
+  return ordered.slice(0, limit).map((x, i) => ({ ...x, sample_order: i + 1, source_type: "still_frame" }));
+}
+const VISUAL_SAMPLE_POLICY_VERSION = 6;
+const VISUAL_SAMPLE_CACHE_TTL_SECONDS = 6 * 60 * 60;
+
+async function loadVisualSampleSetMeta(env, movieId) {
+  if (!env.DB || !movieId) return null;
+  try {
+    const row = await env.DB.prepare(`SELECT policy_version, checked_at, counts_json
+      FROM visual_sample_sets WHERE movie_id = ?`).bind(String(movieId)).first();
+    return row || null;
+  } catch (e) {
+    // Kod, migration tamamlanmadan dağıtılırsa galeri çalışmaya devam etsin.
+    console.warn("visual sample policy metadata henüz hazır değil:", e.message);
+    return null;
+  }
+}
+async function saveVisualSampleSetMeta(env, movieId, counts) {
+  if (!env.DB || !movieId) return;
+  const now = Math.floor(Date.now() / 1000);
+  try {
+    await env.DB.prepare(`INSERT INTO visual_sample_sets (movie_id, policy_version, checked_at, counts_json)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(movie_id) DO UPDATE SET policy_version = excluded.policy_version,
+        checked_at = excluded.checked_at, counts_json = excluded.counts_json`)
+      .bind(String(movieId), VISUAL_SAMPLE_POLICY_VERSION, now, JSON.stringify(counts || {})).run();
+  } catch (e) {
+    console.warn("visual sample policy metadata kaydedilemedi:", e.message);
+  }
+}
+async function loadStoredVisualSamples(env, movieId) {
+  if (!env.DB || !movieId) return [];
+  try {
+    const { results } = await env.DB.prepare(`SELECT vs.id, vs.source_url AS url, vs.source_id, vs.source_name AS source, vs.license, vs.attribution, vs.sample_timestamp, vs.source_type, vp.analysis_status
+      FROM visual_samples vs LEFT JOIN visual_profiles vp ON vp.movie_id = vs.movie_id WHERE vs.movie_id = ? AND vs.source_type = 'still_frame' ORDER BY vs.id ASC LIMIT 20`).bind(String(movieId)).all();
+    const rows = results || [];
+    if (!rows.length) return [];
+
+    // source_id kimlik bilgisidir; thumbnail servisine yalnızca gerçek HTTPS URL'si gönderilir.
+    const validRows = rows.filter((row) => {
+      try { const parsed = new URL(String(row.url || "")); return parsed.protocol === "https:" && Boolean(parsed.hostname); }
+      catch { return false; }
+    });
+    if (validRows.length !== rows.length) {
+      console.warn(`[visual-samples] geçersiz source_url bulundu; yeniden toplanacak: ${movieId}`, { total: rows.length, valid: validRows.length });
+      await env.DB.prepare("DELETE FROM visual_samples WHERE movie_id = ? AND source_type = 'still_frame'").bind(String(movieId)).run();
+      return [];
+    }
+    return validRows.map((r, i) => ({ ...r, title: r.source_id || `Sahne ${i + 1}`,
+      thumbnailPath: `/image/thumbnail?src=${encodeURIComponent(r.url)}`, sample_order: i + 1 }));
+  } catch (e) {
+    console.error("visual samples read failed:", e.message);
+    throw new Error(`Seçilmiş görsel listesi Turso'dan okunamadı: ${e.message}`);
+  }
+}
+
+async function saveVisualSamples(env, movieId, images) {
+  if (!env.DB) throw new Error("Test Turso bağlantısı yok; görsel örnekleri kaydedilmedi.");
+  if (!movieId || !images.length) return;
+  const now = Math.floor(Date.now() / 1000);
+  const statements = [env.DB.prepare("DELETE FROM visual_samples WHERE movie_id = ? AND source_type = 'still_frame'").bind(String(movieId))];
+  for (const img of images) {
+    statements.push(env.DB.prepare(`INSERT INTO visual_samples
+      (movie_id, source_type, source_url, source_id, source_name, license, attribution, match_confidence, image_hash, sample_timestamp, created_at)
+      VALUES (?, 'still_frame', ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(String(movieId), img.url, String(img.source_id || ""), String(img.source || ""), String(img.license || ""), String(img.attribution || ""), img.source === "crawlora" ? 0.95 : 0.8, null, Number(img.position || img.sample_order || 0), now));
+  }
+  await env.DB.batch(statements);
+}
 async function wikidataBatchOnce(env, movies, timeoutMs, outerSignal) { const results = new Map(); if (!movies.length) return results; const rows = movies.map(m => { const title = (m.original_title || m.title || "").replace(/\\/g, "\\\\").replace(/"/g, '\\"'); return `("${title}"@en ${m.id})`; }).join(" "); const query = `SELECT ?movieId ?item ?originalWorkLabel ?filmingLocationLabel ?filmingCountryLabel ?award ?awardLabel ?nominatedLabel WHERE { VALUES (?title ?movieId) { ${rows} } ?item rdfs:label ?title . ?item wdt:P31 wd:Q11424 . OPTIONAL { ?item wdt:P144 ?originalWork. } OPTIONAL { ?item wdt:P915 ?filmingLocation. } OPTIONAL { ?filmingLocation wdt:P17 ?filmingCountry. } OPTIONAL { ?item wdt:P166 ?award. } OPTIONAL { ?item wdt:P1411 ?nominated. } SERVICE wikibase:label { bd:serviceParam wikibase:language "en,tr". } } LIMIT 300`; const url = "https://query.wikidata.org/sparql?query=" + encodeURIComponent(query); const data = await fetchJSON(url, { headers: { "Accept": "application/sparql-results+json", "User-Agent": USER_AGENT } }, "Wikidata", timeoutMs, outerSignal); const bindings = data.results?.bindings || []; const byId = new Map(); for (const b of bindings) { const id = b.movieId?.value || ""; if (!byId.has(id)) byId.set(id, { originalWork: null, locations: new Set(), countries: new Set(), awards: new Set(), nominations: new Set() }); const rec = byId.get(id); if (b.originalWorkLabel?.value) rec.originalWork = b.originalWorkLabel.value; if (b.filmingLocationLabel?.value) rec.locations.add(b.filmingLocationLabel.value); if (b.filmingCountryLabel?.value) rec.countries.add(b.filmingCountryLabel.value); const aq = b.award?.value || ""; if (aq) { const q = aq.split("/").pop(); if (/^Q\d+$/.test(q)) rec.awards.add(q); } const nq = b.nominated?.value || ""; if (nq) { const q = nq.split("/").pop(); if (/^Q\d+$/.test(q)) rec.nominations.add(q); } } for (const [id, rec] of byId) results.set(id, { originalWork: rec.originalWork, filmingLocations: [...rec.locations], filmingCountries: [...rec.countries], awards: [...rec.awards], nominations: [...rec.nominations] }); return results; }
 export async function wikidataBatch(env, movies, outerSignal) { try { return await wikidataBatchOnce(env, movies, 25000, outerSignal); } catch (e) { console.warn("wikidata batch:", e.message); return new Map(); } }
 
-export async function handleImages(env, url, signal) { const id = url.searchParams.get("id"); const title = url.searchParams.get("title") || ""; const originalTitle = url.searchParams.get("original_title") || title; const movie = { id, title, original_title: originalTitle }; const [tmdbList, commonsList] = await Promise.all([tmdbBackdrops(env, movie, signal).catch(e => { console.warn("tmdb backdrops:", e.message); return []; }), commonsScenes(env, movie, signal).catch(e => { console.warn("commons scenes:", e.message); return []; })]); const tmdbSorted = [...tmdbList].sort((a, b) => (b.vote_average || 0) - (a.vote_average || 0)); const seen = new Set(); const merged = []; for (const img of [...tmdbSorted, ...commonsList]) { const key = String(img.url || "").split("/").pop().split("?")[0].toLowerCase(); if (!key || seen.has(key)) continue; seen.add(key); merged.push(img); if (merged.length >= 8) break; } return { images: merged }; }
+export async function handleImages(env, url, signal) {
+  const id = url.searchParams.get("id");
+  const title = url.searchParams.get("title") || "";
+  const originalTitle = url.searchParams.get("original_title") || title;
+  const imdbId = url.searchParams.get("imdb_id") || url.searchParams.get("imdbId") || "";
+  const movie = { id, title, original_title: originalTitle };
+
+  // Aynı politika sürümüyle son 6 saatte toplanmış set varsa tekrar harici kaynak çağırma.
+  const meta = await loadVisualSampleSetMeta(env, id);
+  const now = Math.floor(Date.now() / 1000);
+  const forceRefresh = ["1", "true", "yes"].includes(String(url.searchParams.get("refresh") || "").toLowerCase());
+  const cacheIdentity = {
+    imdbId: String(imdbId || "").trim().toLowerCase(),
+    title: String(originalTitle || title || "").trim().toLowerCase(),
+  };
+  let cachedCounts = {};
+  try { cachedCounts = JSON.parse(meta?.counts_json || "{}"); } catch {}
+  const previousIdentity = cachedCounts.cacheIdentity || null;
+  const identityMatches = previousIdentity
+    && String(previousIdentity.imdbId || "") === cacheIdentity.imdbId
+    && String(previousIdentity.title || "") === cacheIdentity.title;
+  const previousHadErrors = Object.keys(cachedCounts.sourceErrors || {}).length > 0;
+  const cacheValid = !forceRefresh && meta
+    && Number(meta.policy_version) === VISUAL_SAMPLE_POLICY_VERSION
+    && identityMatches && !previousHadErrors
+    && now - Number(meta.checked_at || 0) < VISUAL_SAMPLE_CACHE_TTL_SECONDS;
+  if (cacheValid) {
+    const stored = await loadStoredVisualSamples(env, id);
+    return { images: stored, counts: { ...cachedCounts, stored: stored.length }, imdbId: imdbId || null,
+      analysisStatus: stored[0]?.analysis_status || "pending", sourcePolicyVersion: VISUAL_SAMPLE_POLICY_VERSION, cached: true };
+  }
+
+  // Dört kaynak da her yenilemede sorgulanır. Böylece bir kaynağın tek başına
+  // 20 görsel sağlaması diğer kaynakların katkısını engellemez.
+  const groups = { crawlora: [], tmdb: [], commons: [], wikidata: [] };
+  const counts = { crawlora: 0, tmdb: 0, commons: 0, wikidata: 0, sourceErrors: {} };
+  try { groups.crawlora = await crawloraStillFrames(env, imdbId, signal, 1000, { forceRefresh }); }
+  catch (e) { console.warn("crawlora still frames:", e.message); counts.sourceErrors.crawlora = String(e?.message || e).slice(0, 240); }
+  counts.crawlora = groups.crawlora.length;
+  counts.crawloraDiagnostics = getCrawloraDiagnostics(imdbId) || {
+    requested: 0, accepted: 0, rejected: 0,
+    reason: !imdbId ? "movie_has_no_imdb_id" : (!env.CRAWLORA_API_KEY ? "api_key_missing" : "no_diagnostic"),
+  };
+
+  try { groups.tmdb = await tmdbBackdrops(env, movie, signal); }
+  catch (e) { console.warn("tmdb backdrops:", e.message); counts.sourceErrors.tmdb = String(e?.message || e).slice(0, 240); }
+  counts.tmdb = groups.tmdb.length;
+
+  try { groups.commons = await commonsScenes(env, movie, signal); }
+  catch (e) { console.warn("commons scenes:", e.message); counts.sourceErrors.commons = String(e?.message || e).slice(0, 240); }
+  counts.commons = groups.commons.length;
+
+  try { groups.wikidata = await wikidataImages(env, imdbId, signal); }
+  catch (e) { console.warn("wikidata images:", e.message); counts.sourceErrors.wikidata = String(e?.message || e).slice(0, 240); }
+  counts.wikidata = groups.wikidata.length;
+  counts.wikidataDiagnostics = groups.wikidata.diagnostics || { requested: 0, bindings: 0, accepted: 0, reason: "not_run" };
+
+  const selected = selectRepresentativeImages(groups, 20);
+  counts.fetchedBySource = {
+    crawlora: groups.crawlora.length,
+    tmdb: groups.tmdb.length,
+    commons: groups.commons.length,
+    wikidata: groups.wikidata.length,
+  };
+  // Kaynak bazında gerçek seçimi raporla; 20 hedefi tamamlanamadıysa eksik
+  // kalan miktar da teşhiste açıkça görülsün.
+  counts.selected = selected.length;
+  counts.selectedBySource = {
+    crawlora: selected.filter(x => x.source === "crawlora").length,
+    tmdb: selected.filter(x => x.source === "tmdb").length,
+    commons: selected.filter(x => x.source === "commons").length,
+    wikidata: selected.filter(x => x.source === "wikidata").length,
+  };
+  counts.remainingTo20 = Math.max(0, 20 - selected.length);
+  counts.cacheIdentity = cacheIdentity;
+  counts.refreshRequested = forceRefresh;
+
+  // Yeni kaynaklar hiç sonuç vermediyse önceki geçerli galeri setini silme.
+  if (selected.length) await saveVisualSamples(env, id, selected);
+  // Hatalı/eksik taramayı da kaydet; cache kontrolü sourceErrors varsa yeniden dener.
+  // Böylece önceki başarılı metadata, başarısız yenilemeden sonra eski sonucu gizleyemez.
+  await saveVisualSampleSetMeta(env, id, counts);
+  let images = selected.map(img => ({ ...img, thumbnailPath: `/image/thumbnail?src=${encodeURIComponent(img.url)}` }));
+  if (!images.length) images = await loadStoredVisualSamples(env, id);
+  return { images, counts, imdbId: imdbId || null,
+    analysisStatus: images[0]?.analysis_status || "pending", sourcePolicyVersion: VISUAL_SAMPLE_POLICY_VERSION, cached: false };
+}
 
 export async function tmdbRoute(env, url, signal) {
   initKeys(env);
   const path = url.pathname.replace(/^\/tmdb/, "");
   if (path === "/genre/movie/list") return tmdb(env, path, { language: url.searchParams.get("language") || "tr-TR" }, signal);
   if (path === "/configuration/languages") return tmdb(env, path, {}, signal);
+  if (path === "/watch/providers/movie") return tmdb(env, path, { language: url.searchParams.get("language") || "tr-TR", watch_region: url.searchParams.get("watch_region") || "TR" }, signal);
   if (path === "/configuration/countries") return tmdb(env, path, { language: url.searchParams.get("language") || "tr-TR" }, signal);
-  if (path === "/search/movie") return tmdb(env, path, { query: url.searchParams.get("query") || "", language: url.searchParams.get("language") || "tr-TR", page: url.searchParams.get("page") || 1, include_adult: "false" }, signal);
+  if (path === "/search/movie") return tmdb(env, path, { query: url.searchParams.get("query") || "", language: url.searchParams.get("language") || "tr-TR", page: url.searchParams.get("page") || 1, include_adult: url.searchParams.get("include_adult") === "true" ? "true" : "false" }, signal);
   if (path === "/search/person") return tmdb(env, path, { query: url.searchParams.get("query") || "", language: url.searchParams.get("language") || "tr-TR", page: url.searchParams.get("page") || 1, include_adult: "false" }, signal);
   if (path === "/search/company") return tmdb(env, path, { query: url.searchParams.get("query") || "", page: url.searchParams.get("page") || 1 }, signal);
   if (path === "/search/keyword") return tmdb(env, path, { query: url.searchParams.get("query") || "", page: url.searchParams.get("page") || 1 }, signal);
   if (path === "/person/popular") return tmdb(env, path, { language: url.searchParams.get("language") || "tr-TR", page: url.searchParams.get("page") || 1 }, signal);
   if (path === "/discover/movie") {
-    const allowed = ["language","sort_by","vote_average.gte","vote_average.lte","vote_count.gte","page","primary_release_date.gte","primary_release_date.lte","with_genres","without_genres","with_original_language","with_origin_country","with_runtime.gte","with_runtime.lte","with_text_query","with_companies","with_keywords","without_companies","without_keywords","with_cast","with_crew","with_people","with_release_type","release_date.gte","release_date.lte","with_watch_providers","with_status"];
+    const allowed = ["language","sort_by","vote_average.gte","vote_average.lte","vote_count.gte","page","primary_release_date.gte","primary_release_date.lte","with_genres","without_genres","with_original_language","with_origin_country","with_runtime.gte","with_runtime.lte","with_text_query","with_companies","with_keywords","without_companies","without_keywords","with_cast","with_crew","with_people","with_release_type","release_date.gte","release_date.lte","with_watch_providers","with_status","include_adult"];
     const params = {}; for (const k of allowed) if (url.searchParams.has(k)) params[k] = url.searchParams.get(k);
     return tmdb(env, path, params, signal);
   }
